@@ -13,6 +13,7 @@
         ],
         "displayName": "RUNNER // MONITOR",
         "enableMultiJS": true,
+        "manifestVersion": 2,
         "messageKeys": [
             "TEMPERATURE",
             "CONDITIONS",
@@ -47,10 +48,14 @@
             "emery",
             "gabbro"
         ],
+        "usesPermissions": [
+            "Location",
+            "Health"
+        ],
         "uuid": "a27fdd15-85a2-4fe1-83fe-7c958ea5ebc9",
         "watchapp": {
             "watchface": true
         }
     },
-    "version": "1.0.5"
+    "version": "1.99.0"
 }
