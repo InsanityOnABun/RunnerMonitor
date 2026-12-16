@@ -48,8 +48,16 @@
             "gabbro"
         ],
         "usesPermissions": [
-            "Location",
-            "Health"
+            {
+                "name": "Location",
+                "reason": "To show your current city name and weather",
+                "required": true
+            },
+            {
+                "name": "Health",
+                "reason": "To show your step count",
+                "required": true
+            }
         ],
         "uuid": "a27fdd15-85a2-4fe1-83fe-7c958ea5ebc9",
         "watchapp": {
