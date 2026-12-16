@@ -1,189 +1,192 @@
-var Clay = require('@rebble/clay');
-var clayConfig = require('./config');
-var clay = new Clay(clayConfig);
+// --- Weather report ----------------------------------------------------------
+// Weather and city come from whichever weather plugin the user has chosen in the
+// Pebble app. The subscription pushes an update whenever the data changes, so
+// nothing here polls, uses the network, or asks for a GPS fix.
 
-function weatherCodeToCondition(code) {
-    if (code === 0) return 'Clear';
-    if (code <= 3) return 'Cloudy';
-    if (code <= 48) return 'Fog';
-    if (code <= 55) return 'Drizzle';
-    if (code <= 57) return 'Fz. Drizzle';
-    if (code <= 65) return 'Rain';
-    if (code <= 67) return 'Fz. Rain';
-    if (code <= 75) return 'Snow';
-    if (code <= 77) return 'Snow Grains';
-    if (code <= 82) return 'Showers';
-    if (code <= 86) return 'Snow Shwrs';
-    if (code === 95) return 'T-Storm';
-    if (code <= 99) return 'T-Storm';
-    return 'Unknown';
+var PUSH_DELAY_MS  = 200;
+var RETRY_DELAY_MS = 2000;
+var MAX_RETRIES    = 3;
+
+// The report the watch should be showing. 'CITY' appears in the signal/city text
+// layer. 'CONDITIONS' appears in the weather layer: after the temperature if there
+// is one, otherwise alone as a raw status string.
+var report = { 'CITY': '>> UPLINK <<', 'CONDITIONS': '>> SAMPLING ATMO <<' };
+var hasReading = false; // True while the report is real weather, not a status.
+var pushTimer = null;
+
+// Coalesced, so a status that is replaced straight away never reaches the watch.
+function pushReport() {
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(function() { sendReport(MAX_RETRIES); }, PUSH_DELAY_MS);
 }
 
-// Sends a status-only update to the watch.
-// 'city' appears in the signal/city text layer.
-// 'conditions' (without temperature) appears in the weather layer as a raw status string.
-function sendStatus(city, conditions) {
-    var dict = {};
-    if (city)       dict['CITY']       = city;
-    if (conditions) dict['CONDITIONS'] = conditions;
-    Pebble.sendAppMessage(dict,
-        function() { console.log('Status sent: ' + city + ' / ' + conditions); },
-        function(e) { console.log('Status send failed: ' + JSON.stringify(e)); }
-    );
-}
-
-// Generic async XHR helper.
-// Calls onSuccess(responseText) on HTTP 200, onFailure(statusOrErrorString) otherwise.
-function xhrRequest(url, onSuccess, onFailure) {
-    var xhr = new XMLHttpRequest();
-    xhr.onload = function() {
-        if (xhr.status === 200) {
-            onSuccess(xhr.responseText);
-        } else {
-            onFailure(xhr.status);
-        }
-    };
-    xhr.onerror = function() {
-        onFailure('NET ERR');
-    };
-    xhr.ontimeout = function() {
-        onFailure('TIMEOUT');
-    };
-    xhr.open('GET', url, true);
-    xhr.send();
-}
-
-function locationSuccess(pos) {
-    // Step 3 of 4: GPS lock acquired, now fetching weather + city data.
-    sendStatus('>> POSITION FIX <<', '>> SAMPLING ATMO <<');
-
-    var urlWeather = 'https://api.open-meteo.com/v1/forecast?' +
-        'latitude='  + pos.coords.latitude +
-        '&longitude=' + pos.coords.longitude +
-        '&current=temperature_2m,weather_code';
-
-    var urlCity = 'https://api.bigdatacloud.net/data/reverse-geocode-client?' +
-        'latitude='  + pos.coords.latitude +
-        '&longitude=' + pos.coords.longitude +
-        '&localityLanguage=en';
-
-    // Results collected from the two parallel requests.
-    var results = { weather: null, city: null };
-    var pending = 2;
-    var failed  = false; // Ensures we only report the first failure once.
-
-    function checkDone() {
-        pending--;
-        if (pending > 0 || failed) {
-            return;
-        }
-
-        // Step 4 of 4: Send complete weather data to watch.
-        var dictionary = {
-            'TEMPERATURE': results.weather.temperature,
-            'CONDITIONS':  results.weather.conditions,
-            'CITY':        results.city === undefined ? '!! CITY UNDEFINED !!' : results.city
-        };
-
-        Pebble.sendAppMessage(dictionary,
-            function(e) { console.log('Weather info sent!'); },
-            function(e) {console.log('Error sending weather info: ' + JSON.stringify(e));}
-        );
-    }
-
-    function fail(cityMsg, condMsg) {
-        if (failed) return;
-        failed = true;
-        sendStatus(cityMsg, condMsg);
-    }
-
-    // --- Weather XHR (async) ---
-    xhrRequest(urlWeather,
-        function(responseText) {
-            try {
-                var weatherJson = JSON.parse(responseText);
-                results.weather = {
-                    temperature: Math.round(weatherJson.current.temperature_2m),
-                    conditions:  weatherCodeToCondition(weatherJson.current.weather_code)
-                };
-                checkDone();
-            } catch (e) {
-                console.log('Exception parsing weather: ' + e.message);
-                var errSnippet = e.message ? e.message.substring(0, 18) : 'UNKNOWN';
-                fail('!! EXCEPTION !!', '!!' + errSnippet + '!!');
+function sendReport(retriesLeft) {
+    pushTimer = null;
+    Pebble.sendAppMessage(report,
+        function() { console.log('Weather report sent: ' + JSON.stringify(report)); },
+        function(e) {
+            console.log('Weather report send failed: ' + JSON.stringify(e));
+            if (retriesLeft > 0 && !pushTimer) {
+                pushTimer = setTimeout(function() { sendReport(retriesLeft - 1); }, RETRY_DELAY_MS);
             }
-        },
-        function(status) {
-            console.log('Weather XHR failed, HTTP ' + status);
-            fail('!! ATMO XHR FAIL !!', '!! HTTP ' + status + ' !!');
-        }
-    );
-
-    // --- City XHR (async) ---
-    xhrRequest(urlCity,
-        function(responseText) {
-            try {
-                results.city = JSON.parse(responseText).city;
-                checkDone();
-            } catch (e) {
-                console.log('Exception parsing city: ' + e.message);
-                var errSnippet = e.message ? e.message.substring(0, 18) : 'UNKNOWN';
-                fail('!! EXCEPTION !!', '!!' + errSnippet + '!!');
-            }
-        },
-        function(status) {
-            console.log('City XHR failed, HTTP ' + status);
-            fail('!! CITY XHR FAIL !!', '!! HTTP ' + status + ' !!');
         }
     );
 }
 
-function locationError(err) {
-    console.log('Error requesting location! Code: ' + err.code + ' - ' + err.message);
-    // Send both CITY (signal layer) and CONDITIONS (weather layer) so both fields update.
-    Pebble.sendAppMessage(
-        {
-            'CITY':       '!! GEOSYNC FAIL[' + err.code + '] !!',
-            'CONDITIONS': '!! GPS ERR ' + err.code + ': ' +
-                          (err.code === 1 ? 'DENIED' :
-                           err.code === 2 ? 'UNAVAIL' :
-                           err.code === 3 ? 'TIMEOUT' : 'UNKNOWN') + ' !!'
-        },
-        function(e) { console.log('Geoloc error status sent.'); },
-        function(e) { console.log('Error sending geoloc error status: ' + JSON.stringify(e)); }
-    );
+function setStatus(city, conditions) {
+    hasReading = false;
+    report = { 'CITY': city, 'CONDITIONS': conditions };
+    pushReport();
 }
 
-function getWeather() {
-    // Step 1 of 4: Check that the Geolocation API is available at all.
-    if (!navigator.geolocation) {
-        console.log('Geolocation API not available!');
-        sendStatus('!! NO GEOLOC API !!', '!! GEOLOC UNAVAIL !!');
+// A plugin can leave out any property, and any shape of one.
+function textOf(property) {
+    var shape = property && (property.shortText || property.longText);
+    return shape ? shape.text : '';
+}
+
+function conditionOf(properties) {
+    // The built-in plugin says "Sunny" for this code, even at night.
+    if (textOf(properties.condition_code) === 'sun') return 'Clear';
+    return textOf(properties.condition) || 'Unknown';
+}
+
+function onWeather(envelope) {
+    // Places are in the user's own order, most important first.
+    var place = envelope.instances[0];
+    if (!place) {
+        setStatus('!! NO LOCATION !!', 'ADD IN PEBBLE APP');
         return;
     }
 
-    // Step 2 of 4: Geolocation API present; beginning position request.
-    sendStatus('>> LOCATING <<', '>> ACQUIRING GPS <<');
+    var properties = place.properties;
+    hasReading = true;
+    report = {
+        // Cut to what the watch has room for, so a long name can't overflow its inbox.
+        'CITY':       (textOf(properties.name) || '!! CITY UNDEFINED !!').substring(0, 27),
+        'CONDITIONS': conditionOf(properties).substring(0, 31)
+    };
 
-    navigator.geolocation.getCurrentPosition(
-        locationSuccess,
-        locationError,
-        { timeout: 15000, maximumAge: 60000 }
+    // The reading is in the user's Pebble app units. Send both, each rounded once,
+    // so the watch's own Fahrenheit setting doesn't need a conversion or a refetch.
+    var reading = properties.temperature && properties.temperature.numericValue;
+    if (reading) {
+        var isFahrenheit = /F/.test(reading.unit);
+        report['TEMPERATURE_C'] = Math.round(isFahrenheit ? (reading.value - 32) * 5 / 9 : reading.value);
+        report['TEMPERATURE_F'] = Math.round(isFahrenheit ? reading.value : reading.value * 9 / 5 + 32);
+    }
+    pushReport();
+}
+
+// An error doesn't end the subscription: once the problem clears (the user allows
+// Location, say), onWeather is called as usual.
+function onWeatherError(err) {
+    console.log('Weather source error: ' + err.code + ' - ' + err.message);
+    if (err.code === 'PERMISSION_DENIED') { // Refused, or not answered yet.
+        setStatus('!! LOC LOCKED !!', 'ALLOW IN PEBBLE APP');
+    } else if (!hasReading) {
+        setStatus('!! ATMO LINK FAIL !!', '!!' + String(err.code).replace(/_/g, ' ') + '!!');
+    }
+}
+
+function subscribeToWeather() {
+    if (typeof Pebble.subscribeToSource !== 'function') {
+        console.log('This version of the Pebble app has no plugin support!');
+        setStatus('!! NO PLUGIN API !!', 'UPDATE PEBBLE APP');
+        return;
+    }
+
+    pushReport();
+    Pebble.subscribeToSource({
+        category: 'weather',
+        item: 'location',
+        properties: ['name', 'temperature', 'condition', 'condition_code'],
+        limit: 1,
+        onData: onWeather,
+        onError: onWeatherError
+    });
+}
+
+// --- Settings ----------------------------------------------------------------
+// config.html edits these through 'configmessage'. The watch keeps its own copy.
+
+var SETTINGS_KEY = 'settings';
+var CLAY_SETTINGS_KEY = 'clay-settings'; // Where versions built on Clay kept them.
+
+var DEFAULT_SETTINGS = {
+    showCity:        true,
+    showWeather:     true,
+    useFahrenheit:   true,
+    changeBacklight: true,
+    topText:         'RUNNER // MONITOR'
+};
+
+function loadSettings() {
+    var saved = null;
+    try {
+        saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || localStorage.getItem(CLAY_SETTINGS_KEY));
+    } catch (e) {
+        console.log('Ignoring unreadable settings: ' + e.message);
+    }
+
+    var settings = {};
+    Object.keys(DEFAULT_SETTINGS).forEach(function(key) {
+        var isValid = saved && typeof saved[key] === typeof DEFAULT_SETTINGS[key];
+        settings[key] = isValid ? saved[key] : DEFAULT_SETTINGS[key];
+    });
+    return settings;
+}
+
+// Saved only once the watch has it, so the page never shows a setting the watch missed.
+function changeSetting(key, value, respond) {
+    if (!DEFAULT_SETTINGS.hasOwnProperty(key) || typeof value !== typeof DEFAULT_SETTINGS[key]) {
+        respond({ error: 'Invalid setting: ' + key });
+        return;
+    }
+
+    var message = {};
+    message[key] = typeof value === 'boolean' ? (value ? 1 : 0) : value;
+    Pebble.sendAppMessage(message,
+        function() {
+            var settings = loadSettings();
+            settings[key] = value;
+            localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+            respond({ ok: true });
+        },
+        function(e) {
+            console.log('Sending ' + key + ' failed: ' + JSON.stringify(e));
+            respond({ error: 'Could not reach the watch' });
+        }
     );
 }
 
-Pebble.addEventListener('ready',
+Pebble.addEventListener('configmessage',
     function(e) {
-        console.log('PebbleKit JS ready!');
-        getWeather();
+        var message = e.data || {};
+        if (message.type === 'load') {
+            e.respond({ settings: loadSettings() });
+        } else if (message.type === 'set') {
+            changeSetting(message.key, message.value, e.respond);
+        } else {
+            e.respond({ error: 'Unknown message: ' + message.type });
+        }
     }
 );
 
+// --- Lifecycle ---------------------------------------------------------------
+Pebble.addEventListener('ready',
+    function(e) {
+        console.log('PebbleKit JS ready!');
+        subscribeToWeather();
+    }
+);
+
+// The watch asks for the report again after reconnecting or changing what it shows.
 Pebble.addEventListener('appmessage',
     function(e) {
         console.log('AppMessage received!');
         if (e.payload['REQUEST_WEATHER']) {
-            getWeather();
+            pushReport();
         }
     }
 );

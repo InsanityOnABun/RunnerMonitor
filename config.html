@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RUNNER // MONITOR</title>
+<style>
+    :root {
+        color-scheme: dark;
+        --acid: #c2fe0b;
+        --alert: #ff4fa8;
+        --panel: #16181a;
+        --line: #34383c;
+        --muted: #a3a9af;
+    }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0 auto;
+        padding: 20px 16px 40px;
+        max-width: 560px;
+        background: #000;
+        color: #f2f4f5;
+        font: 16px/1.4 system-ui, -apple-system, sans-serif;
+    }
+    h1 { margin: 0; color: var(--acid); font-size: 22px; letter-spacing: .04em; }
+    h2 { margin: 28px 0 8px; color: var(--acid); font-size: 15px; }
+    #status { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+    #status.error { color: var(--alert); }
+    fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+    fieldset:disabled { opacity: .45; }
+    .panel { background: var(--panel); border: 1px solid var(--line); }
+    .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        min-height: 52px;
+        padding: 10px 14px;
+    }
+    .row + .row, .row.stacked { border-top: 1px solid var(--line); }
+    .row.stacked { display: block; }
+    .hint { display: block; margin-top: 4px; color: var(--muted); font-size: 13px; }
+    p.hint { margin: 8px 2px 0; }
+
+    input[type=checkbox] {
+        appearance: none;
+        -webkit-appearance: none;
+        position: relative;
+        flex: none;
+        width: 48px;
+        height: 28px;
+        margin: 0;
+        border: 1px solid #6b7177;
+        background: #000;
+    }
+    input[type=checkbox]::after {
+        content: "";
+        position: absolute;
+        top: 4px;
+        left: 4px;
+        width: 18px;
+        height: 18px;
+        background: #8b9197;
+    }
+    input[type=checkbox]:checked { border-color: var(--acid); background: var(--acid); }
+    input[type=checkbox]:checked::after { left: 24px; background: #000; }
+
+    input[type=text] {
+        width: 100%;
+        margin-top: 8px;
+        padding: 10px 12px;
+        border: 1px solid #6b7177;
+        border-radius: 0;
+        background: #000;
+        color: inherit;
+        font: inherit;
+    }
+    input:focus-visible { outline: 2px solid var(--acid); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<h1>RUNNER // MONITOR</h1>
+<p id="status" role="status">Waiting for the watchface. It has to be running on your watch.</p>
+
+<fieldset id="settings" disabled>
+    <h2>Weather</h2>
+    <div class="panel">
+        <label class="row">Show city name <input type="checkbox" id="showCity"></label>
+        <label class="row">Show weather information <input type="checkbox" id="showWeather"></label>
+        <label class="row">Use Fahrenheit <input type="checkbox" id="useFahrenheit"></label>
+    </div>
+    <p class="hint">Weather and city come from the Pebble app, for the first place in its list of
+        weather locations. To see the weather where you are, put your current location first.</p>
+
+    <h2>Misc</h2>
+    <div class="panel">
+        <label class="row">
+            <span>Change backlight colors
+                <span class="hint">Marathon Chartreuse normally, Alert Magenta when Bluetooth is
+                    disconnected. Has no effect on watches without a colored backlight.</span>
+            </span>
+            <input type="checkbox" id="changeBacklight">
+        </label>
+        <label class="row stacked">Text at the top of the watchface
+            <input type="text" id="topText" maxlength="25" placeholder="RUNNER // MONITOR"
+                autocomplete="off" autocapitalize="characters" spellcheck="false">
+        </label>
+    </div>
+</fieldset>
+
+<script>
+    var TYPING_PAUSE_MS = 600;
+    var LOAD_RETRY_MS = 1000;
+    var LOAD_RETRIES = 5;
+
+    var form = document.getElementById('settings');
+    var statusLine = document.getElementById('status');
+    var controls = Array.prototype.slice.call(form.querySelectorAll('input'));
+
+    function showStatus(text, isError) {
+        statusLine.textContent = text;
+        statusLine.className = isError ? 'error' : '';
+    }
+
+    function valueOf(control) {
+        return control.type === 'checkbox' ? control.checked : control.value;
+    }
+
+    function load() {
+        return Pebble.sendMessage('pkjs', { type: 'load' }).then(function(reply) {
+            if (!reply || !reply.settings) return false;
+            controls.forEach(function(control) {
+                var value = reply.settings[control.id];
+                if (control.type === 'checkbox') control.checked = value;
+                else control.value = value;
+                control.savedValue = value;
+            });
+            form.disabled = false;
+            return true;
+        });
+    }
+
+    // The watchface's JavaScript can still be starting up when it is reported ready.
+    function start(retriesLeft) {
+        load().then(function(loaded) {
+            if (loaded) {
+                showStatus('Changes apply straight away.');
+            } else if (retriesLeft > 0) {
+                setTimeout(function() { start(retriesLeft - 1); }, LOAD_RETRY_MS);
+            } else {
+                showStatus('The watchface did not answer. Close this page and open it again.', true);
+            }
+        });
+    }
+
+    function save(control) {
+        clearTimeout(control.typingTimer);
+        var value = valueOf(control);
+        if (value === control.savedValue) return;
+
+        var previous = control.savedValue;
+        control.savedValue = value;
+        showStatus('Saving…');
+        Pebble.sendMessage('pkjs', { type: 'set', key: control.id, value: value }).then(function(reply) {
+            if (reply && reply.ok) {
+                showStatus('Saved to your watch.');
+                return;
+            }
+            // Go back to what the watch still has, unless it was changed again meanwhile.
+            if (control.savedValue === value) control.savedValue = previous;
+            if (control.type === 'checkbox' && control.checked === value) control.checked = previous;
+            showStatus('Not saved: ' + ((reply && reply.error) || 'the watchface did not answer') + '.', true);
+        });
+    }
+
+    controls.forEach(function(control) {
+        control.addEventListener('change', function() { save(control); });
+        if (control.type === 'text') {
+            // Leaving the page doesn't always fire 'change', so save after a pause in typing too.
+            control.addEventListener('input', function() {
+                clearTimeout(control.typingTimer);
+                control.typingTimer = setTimeout(function() { save(control); }, TYPING_PAUSE_MS);
+            });
+        }
+    });
+
+    Pebble.addEventListener('ready', function(event) {
+        if (event.target === 'pkjs') start(LOAD_RETRIES);
+    });
+</script>
+</body>
+</html>

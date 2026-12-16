@@ -20,22 +20,21 @@
 #define SETTINGS_KEY_SHOW_CITY        101
 #define SETTINGS_KEY_SHOW_WEATHER     102
 #define SETTINGS_KEY_USE_FAHRENHEIT   103
-#define SETTINGS_KEY_WEATHER_INTERVAL 104
+#define SETTINGS_KEY_WEATHER_INTERVAL 104 // Version 1 only
 #define SETTINGS_KEY_TOP_TEXT         105
 #define SETTINGS_KEY_CHANGE_BACKLIGHT 106
 
-#define SETTINGS_VERSION 1
+#define SETTINGS_VERSION 2
 
-typedef struct ClaySettings {
+typedef struct Settings {
     char topText[26];
     bool showCity;
     bool showWeather;
     bool useFahrenheit;
-    int  weatherInterval;
     bool changeBacklight;
-} ClaySettings;
+} Settings;
 
-static ClaySettings settings;
+static Settings settings;
 
 // --- UI handles and fonts ---------------------------------------------------
 static Window    *s_window;
@@ -65,6 +64,9 @@ static char s_battery_buf[24];
 static int  s_steps;
 static bool s_signal;
 static bool s_quiet;
+// True until the phone has sent weather (or a status) since launch or since it was
+// last asked; while true, the watch asks again every minute.
+static bool s_awaiting_weather = true;
 
 static BatteryChargeState s_battery_state;
 
@@ -100,7 +102,6 @@ static void prv_default_settings(void) {
     settings.showCity        = true;
     settings.showWeather     = true;
     settings.useFahrenheit   = true;
-    settings.weatherInterval = 30;
     settings.changeBacklight = true;
 }
 
@@ -110,7 +111,6 @@ static void prv_save_settings(void) {
     persist_write_bool(SETTINGS_KEY_SHOW_CITY,       settings.showCity);
     persist_write_bool(SETTINGS_KEY_SHOW_WEATHER,    settings.showWeather);
     persist_write_bool(SETTINGS_KEY_USE_FAHRENHEIT,  settings.useFahrenheit);
-    persist_write_int(SETTINGS_KEY_WEATHER_INTERVAL, settings.weatherInterval);
     persist_write_bool(SETTINGS_KEY_CHANGE_BACKLIGHT, settings.changeBacklight);
 }
 
@@ -136,7 +136,6 @@ static void prv_migrate_legacy_settings(void) {
         persist_write_bool(SETTINGS_KEY_SHOW_CITY,       old.showCity);
         persist_write_bool(SETTINGS_KEY_SHOW_WEATHER,    old.showWeather);
         persist_write_bool(SETTINGS_KEY_USE_FAHRENHEIT,  old.useFahrenheit);
-        persist_write_int(SETTINGS_KEY_WEATHER_INTERVAL, old.weatherInterval);
         persist_write_string(SETTINGS_KEY_TOP_TEXT,      old.topText);
 
         persist_delete(SETTINGS_KEY_LEGACY_2);
@@ -169,7 +168,8 @@ static void prv_migrate_legacy_settings(void) {
         APP_LOG(APP_LOG_LEVEL_INFO,
                 "Migrating from settings version %d to latest version",
                 persist_read_int(SETTINGS_KEY_VERSION));
-        // Nothing here yet — still on version 1.
+        // Version 2 dropped the interval: the phone now sends weather as it changes.
+        persist_delete(SETTINGS_KEY_WEATHER_INTERVAL);
 
     } else {
         APP_LOG(APP_LOG_LEVEL_INFO, "Old and current settings versions match");
@@ -197,9 +197,6 @@ static void prv_load_settings(void) {
     }
     if (persist_exists(SETTINGS_KEY_USE_FAHRENHEIT)) {
         settings.useFahrenheit = persist_read_bool(SETTINGS_KEY_USE_FAHRENHEIT);
-    }
-    if (persist_exists(SETTINGS_KEY_WEATHER_INTERVAL)) {
-        settings.weatherInterval = persist_read_int(SETTINGS_KEY_WEATHER_INTERVAL);
     }
     if (persist_exists(SETTINGS_KEY_CHANGE_BACKLIGHT)) {
         settings.changeBacklight = persist_read_bool(SETTINGS_KEY_CHANGE_BACKLIGHT);
@@ -319,10 +316,11 @@ static void update_signal(void) {
     update_backlight();
 }
 
-// Requests a weather fetch from the phone and updates the signal and weather
-// lines to communicate whether the request was sent successfully.
+// Asks the phone to send its latest weather again and updates the weather line
+// to communicate whether the request was sent successfully.
 static void update_weather(void) {
     if (s_signal && (settings.showCity || settings.showWeather)) {
+        s_awaiting_weather = true;
         DictionaryIterator *iter;
         AppMessageResult result = app_message_outbox_begin(&iter);
         if (result == APP_MSG_OK) {
@@ -384,11 +382,6 @@ static void update_battery(void) {
 }
 
 // --- Event handlers ---------------------------------------------------------
-static void weather_refresh_timer_handler(void *data) {
-    APP_LOG(APP_LOG_LEVEL_INFO, "Firing delayed weather call");
-    update_weather();
-}
-
 static void tick_handler(struct tm *tick_time, TimeUnits changed) {
     update_time();
     update_steps();
@@ -399,10 +392,9 @@ static void tick_handler(struct tm *tick_time, TimeUnits changed) {
         update_top_header();
     }
 
-    if ((tick_time->tm_min + 1) % settings.weatherInterval == 0) {
-        int delay = rand() % 120000;
-        APP_LOG(APP_LOG_LEVEL_INFO, "Delaying weather call for %d ms", delay);
-        app_timer_register(delay, weather_refresh_timer_handler, NULL);
+    // The phone sends weather whenever it changes; only ask if some went missing
+    if (s_awaiting_weather) {
+        update_weather();
     }
 }
 
@@ -431,12 +423,11 @@ static void bt_handler(bool connected) {
 }
 
 static void inbox_received_handler(DictionaryIterator *iterator, void *context) {
-    // Settings tuples (present only when the Clay config page was submitted)
+    // Settings tuples (the config page sends each one as it is changed)
     Tuple *topText_tuple         = dict_find(iterator, MESSAGE_KEY_topText);
     Tuple *showCity_tuple        = dict_find(iterator, MESSAGE_KEY_showCity);
     Tuple *showWeather_tuple     = dict_find(iterator, MESSAGE_KEY_showWeather);
     Tuple *useFahrenheit_tuple   = dict_find(iterator, MESSAGE_KEY_useFahrenheit);
-    Tuple *weatherInterval_tuple = dict_find(iterator, MESSAGE_KEY_weatherInterval);
     Tuple *changeBacklight_tuple = dict_find(iterator, MESSAGE_KEY_changeBacklight);
 
     if (topText_tuple) {
@@ -451,23 +442,33 @@ static void inbox_received_handler(DictionaryIterator *iterator, void *context) 
     if (showCity_tuple)        settings.showCity        = showCity_tuple->value->int32 == 1;
     if (showWeather_tuple)     settings.showWeather     = showWeather_tuple->value->int32 == 1;
     if (useFahrenheit_tuple)   settings.useFahrenheit   = useFahrenheit_tuple->value->int32 == 1;
-    if (weatherInterval_tuple) settings.weatherInterval = weatherInterval_tuple->value->int32;
-    
+
     if (changeBacklight_tuple) {
         settings.changeBacklight = changeBacklight_tuple->value->int32 == 1;
         update_backlight();
     }
 
     // Only touch flash when a settings tuple actually arrived
-    if (topText_tuple || showCity_tuple || showWeather_tuple || useFahrenheit_tuple || 
-        weatherInterval_tuple || changeBacklight_tuple) {
+    if (topText_tuple || showCity_tuple || showWeather_tuple || useFahrenheit_tuple ||
+        changeBacklight_tuple) {
         prv_save_settings();
     }
 
-    // Weather/status tuples (present only in weather fetch responses)
+    // Weather/status tuples (sent when the weather changes, or when asked for).
+    // The phone sends both temperatures; read the one to display.
     Tuple *city_tuple       = dict_find(iterator, MESSAGE_KEY_CITY);
-    Tuple *temp_tuple       = dict_find(iterator, MESSAGE_KEY_TEMPERATURE);
     Tuple *conditions_tuple = dict_find(iterator, MESSAGE_KEY_CONDITIONS);
+    Tuple *temp_tuple       = dict_find(iterator, settings.useFahrenheit
+                                                  ? MESSAGE_KEY_TEMPERATURE_F
+                                                  : MESSAGE_KEY_TEMPERATURE_C);
+
+    bool has_report      = city_tuple || conditions_tuple;
+    bool display_changed = showCity_tuple || showWeather_tuple || useFahrenheit_tuple;
+
+    if (has_report) s_awaiting_weather = false;
+
+    // A change to any other setting leaves the city and weather lines alone
+    if (!has_report && !display_changed) return;
 
     // Signal / city layer
     if (settings.showCity && city_tuple) {
@@ -482,9 +483,7 @@ static void inbox_received_handler(DictionaryIterator *iterator, void *context) 
     //  2. Conditions only (no temp): the JS sent a status/error string.
     //  3. Neither: fall back to the generic unknown string.
     if (settings.showWeather && temp_tuple && conditions_tuple) {
-        int t = settings.useFahrenheit
-            ? (int)temp_tuple->value->int32 * 9 / 5 + 32
-            : (int)temp_tuple->value->int32;
+        int t = (int)temp_tuple->value->int32;
         const char *tLabel = settings.useFahrenheit ? TEXT_UNIT_F : TEXT_UNIT_C;
 
         snprintf(s_temperature_buf, sizeof(s_temperature_buf), FMT_TEMPERATURE, t, tLabel);
@@ -502,14 +501,15 @@ static void inbox_received_handler(DictionaryIterator *iterator, void *context) 
         text_layer_set_text(s_weather_layer, TEXT_ATMO_UNKNOWN);
     }
 
-    // Settings changes may alter what to display; fetch fresh weather data
-    if (showCity_tuple || showWeather_tuple || useFahrenheit_tuple) update_weather();
+    // Settings changes may alter what to display; ask for the weather again
+    if (display_changed) update_weather();
 }
 
 static void inbox_dropped_handler(AppMessageResult reason, void *context) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "Message dropped! Reason: %d", (int)reason);
     snprintf(s_weather_layer_buf, sizeof(s_weather_layer_buf),
              "!! DROP ERR %d !!", (int)reason);
+    s_awaiting_weather = true; // It may have been the weather
     text_layer_set_text(s_weather_layer, s_weather_layer_buf);
     text_layer_set_text(s_signal_layer, TEXT_MSG_DROPPED);
 }

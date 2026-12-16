@@ -1,8 +1,6 @@
 {
     "author": "charles@rosaaen.dev",
-    "dependencies": {
-        "@rebble/clay": "^1.0.10"
-    },
+    "dependencies": {},
     "keywords": [],
     "name": "runner-monitor",
     "pebble": {
@@ -11,11 +9,13 @@
             "configurable",
             "health"
         ],
+        "configPage": "config.html",
         "displayName": "RUNNER // MONITOR",
         "enableMultiJS": true,
         "manifestVersion": 2,
         "messageKeys": [
-            "TEMPERATURE",
+            "TEMPERATURE_C",
+            "TEMPERATURE_F",
             "CONDITIONS",
             "REQUEST_WEATHER",
             "CITY",
@@ -23,7 +23,6 @@
             "showWeather",
             "topText",
             "useFahrenheit",
-            "weatherInterval",
             "changeBacklight"
         ],
         "projectType": "native",
@@ -57,5 +56,5 @@
             "watchface": true
         }
     },
-    "version": "1.99.0"
+    "version": "1.99.1"
 }
